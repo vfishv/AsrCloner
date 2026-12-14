@@ -22,7 +22,7 @@ permissions:
 jobs:
   test-and-build:
     name: Test & Build macOS (arm64 / x86_64 / universal)
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository (SHA-256 & SHA-1 compatible)
