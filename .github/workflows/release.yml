@@ -25,6 +25,11 @@ on:
           - macos-15-intel
           - macos-15
           - macos-26-intel
+      publish_release:
+        description: "Publish GitHub Release with all 3 DMGs (arm64, x86_64, universal)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
@@ -114,10 +119,12 @@ jobs:
           path: release-assets/*
           retention-days: 14
 
-      - name: Publish GitHub Release (on v* tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release (on v* tag or manual publish_release)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: AsrCloner v${{ steps.meta.outputs.version }}
           generate_release_notes: true
           files: |
             release-assets/*.dmg
