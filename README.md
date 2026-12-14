@@ -1,5 +1,7 @@
 # AsrCloner
 
+[English](README.en.md) | **简体中文**
+
 免费开源的 macOS 原生可启动系统克隆工具，底层直接调用 macOS 自带免费的 `/usr/sbin/asr`（Apple Software Restore），提供**共享核心引擎 + 多版本兼容原生图形界面 + 命令行工具**三位一体架构。
 
 - **开源协议**：MIT License（[LICENSE](LICENSE)）
