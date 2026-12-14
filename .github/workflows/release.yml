@@ -1,0 +1,122 @@
+name: Build & Release (Apple Silicon + Intel)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    name: Test & Build macOS (arm64 / x86_64 / universal)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & Swift version
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run unit tests (AsrClonerCoreTests)
+        run: swift test
+
+      - name: Determine version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VER="${{ github.event.inputs.version }}"
+            VER="${VER#v}"
+          else
+            VER="1.0.0-dev-${GITHUB_SHA::7}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $VER"
+
+      - name: Build Apple Silicon (arm64) DMG & CLI
+        run: |
+          chmod +x scripts/build_app.sh
+          ./scripts/build_app.sh \
+            --arch arm64 \
+            --version "${{ steps.meta.outputs.version }}" \
+            --output-dir dist/arm64 \
+            --dmg
+
+      - name: Build Intel (x86_64) DMG & CLI
+        run: |
+          ./scripts/build_app.sh \
+            --arch x86_64 \
+            --version "${{ steps.meta.outputs.version }}" \
+            --output-dir dist/x86_64 \
+            --dmg
+
+      - name: Build Universal (arm64 + x86_64) DMG & CLI
+        run: |
+          ./scripts/build_app.sh \
+            --arch universal \
+            --version "${{ steps.meta.outputs.version }}" \
+            --output-dir dist/universal \
+            --dmg
+
+      - name: Collect release artifacts & generate SHA256SUMS
+        run: |
+          mkdir -p release-assets
+          cp dist/arm64/*.dmg dist/arm64/*.tar.gz release-assets/
+          cp dist/x86_64/*.dmg dist/x86_64/*.tar.gz release-assets/
+          cp dist/universal/*.dmg dist/universal/*.tar.gz release-assets/
+
+          cd release-assets
+          shasum -a 256 *.dmg *.tar.gz > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Verify minimum macOS deployment target (11.0)
+        run: |
+          otool -l dist/arm64/AsrCloner.app/Contents/MacOS/AsrClonerApp | grep -A 3 LC_BUILD_VERSION
+          otool -l dist/x86_64/AsrCloner.app/Contents/MacOS/AsrClonerApp | grep -A 3 LC_BUILD_VERSION
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AsrCloner-v${{ steps.meta.outputs.version }}
+          path: release-assets/*
+          retention-days: 14
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.dmg
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt
+          body: |
+            ## AsrCloner v${{ steps.meta.outputs.version }}
+
+            Free, open-source macOS bootable system cloner powered by native `/usr/sbin/asr` (macOS 11.0 Big Sur – macOS 26+).
+
+            ### Downloads
+            - **Apple Silicon (M1 / M2 / M3 / M4)**: `AsrCloner-v${{ steps.meta.outputs.version }}-arm64.dmg`
+            - **Intel Mac**: `AsrCloner-v${{ steps.meta.outputs.version }}-x86_64.dmg`
+            - **Universal (Apple Silicon + Intel)**: `AsrCloner-v${{ steps.meta.outputs.version }}-universal.dmg`
+            - **Standalone CLI**: `asrcloner-cli-v${{ steps.meta.outputs.version }}-{arm64,x86_64,universal}.tar.gz`
+
+            > **Note (Unsigned Open-Source Build)**: If macOS Gatekeeper warns on first launch, run `xattr -cr /Applications/AsrCloner.app` or right-click → Open.
