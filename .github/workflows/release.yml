@@ -15,6 +15,16 @@ on:
         description: "Release version label (e.g. 1.0.0)"
         required: false
         default: "1.0.0"
+      runner:
+        description: "macOS Runner (choose Intel if arm64 queue is busy)"
+        type: choice
+        required: false
+        default: "macos-latest"
+        options:
+          - macos-latest
+          - macos-15-intel
+          - macos-15
+          - macos-26-intel
 
 permissions:
   contents: write
@@ -22,7 +32,7 @@ permissions:
 jobs:
   test-and-build:
     name: Test & Build macOS (arm64 / x86_64 / universal)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
 
     steps:
       - name: Checkout repository (SHA-256 & SHA-1 compatible)
