@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. 1.0.0)"
+        description: "Release version label (e.g. 1.0.1)"
         required: false
-        default: "1.0.0"
+        default: "1.0.1"
       runner:
         description: "macOS Runner (choose Intel if arm64 queue is busy)"
         type: choice
@@ -65,7 +65,7 @@ jobs:
             VER="${{ github.event.inputs.version }}"
             VER="${VER#v}"
           else
-            VER="1.0.0-dev-${GITHUB_SHA::7}"
+            VER="1.0.1-dev-${GITHUB_SHA::7}"
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "Resolved version: $VER"

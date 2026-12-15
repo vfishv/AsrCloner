@@ -236,7 +236,50 @@ struct SettingsView: View {
                         }
                     }
 
-                    // 4. About AsrCloner
+                    // 5. System Command Availability Check (All 10 native macOS tools)
+                    CardContainer(padding: 16) {
+                        let tools = appState.permissionReport.toolChecks
+                        let allOK = appState.permissionReport.allToolsAvailable
+                        let availCount = appState.permissionReport.availableToolCount
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Image(systemName: "terminal.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(allOK ? .green : .orange)
+                                Text(L10n.t("settings.tools_section"))
+                                    .font(.system(size: 14, weight: .bold))
+                                Spacer()
+                                StatusPill(
+                                    text: allOK
+                                        ? L10n.t("settings.tools_all_ok", availCount, tools.count)
+                                        : L10n.t("settings.tools_partial", availCount, tools.count),
+                                    color: allOK ? .green : .orange
+                                )
+                            }
+
+                            Text(L10n.t("settings.tools_desc"))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
+
+                            let rows = stride(from: 0, to: tools.count, by: 2).map { i in
+                                Array(tools[i..<min(i + 2, tools.count)])
+                            }
+                            VStack(spacing: 8) {
+                                ForEach(Array(rows.enumerated()), id: \.offset) { _, pair in
+                                    HStack(spacing: 8) {
+                                        ForEach(pair) { tool in
+                                            toolCheckRow(tool)
+                                        }
+                                        if pair.count == 1 {
+                                            Spacer().frame(maxWidth: .infinity)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 6. About AsrCloner
                     CardContainer(padding: 16) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
@@ -339,6 +382,44 @@ struct SettingsView: View {
             )
         }
         .buttonStyle(PlainButtonStyle())
+    }
+
+    private func toolCheckRow(_ tool: SystemToolCheck) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: tool.available ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundColor(tool.available ? .green : (tool.required ? .red : .orange))
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(tool.path)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(tool.available ? L10n.t("settings.tool_supported") : L10n.t("settings.tool_missing"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(tool.available ? .green : (tool.required ? .red : .orange))
+                }
+                Text(tool.localizedPurpose)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(NSColor.windowBackgroundColor))
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    tool.available
+                        ? Color(NSColor.separatorColor).opacity(0.45)
+                        : (tool.required ? Color.red.opacity(0.5) : Color.orange.opacity(0.5)),
+                    lineWidth: 1
+                )
+        )
     }
 
     private func infoRow(_ label: String, value: String) -> some View {

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AsrClonerVersion {
-    public static let current = "1.0.0"
+    public static let current = "1.0.1"
     public static let bundleIdentifier = "com.folderv.asrcloner"
 }
 
@@ -14,19 +14,33 @@ public struct APFSSnapshotInfo: Identifiable, Codable, Hashable {
     public let xid: Int64
     public let purgeable: Bool
     public let limitingContainerShrink: Bool
+    /// Device identifier or mount path of the specific APFS volume owning this snapshot (e.g. `disk2s1` for Data snapshots).
+    public let sourceVolumeDevice: String?
 
     public init(
         name: String,
         uuid: String,
         xid: Int64 = 0,
         purgeable: Bool = false,
-        limitingContainerShrink: Bool = false
+        limitingContainerShrink: Bool = false,
+        sourceVolumeDevice: String? = nil
     ) {
         self.name = name
         self.uuid = uuid
         self.xid = xid
         self.purgeable = purgeable
         self.limitingContainerShrink = limitingContainerShrink
+        self.sourceVolumeDevice = sourceVolumeDevice
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.uuid = try c.decodeIfPresent(String.self, forKey: .uuid) ?? ""
+        self.xid = try c.decodeIfPresent(Int64.self, forKey: .xid) ?? 0
+        self.purgeable = try c.decodeIfPresent(Bool.self, forKey: .purgeable) ?? false
+        self.limitingContainerShrink = try c.decodeIfPresent(Bool.self, forKey: .limitingContainerShrink) ?? false
+        self.sourceVolumeDevice = try c.decodeIfPresent(String.self, forKey: .sourceVolumeDevice)
     }
 
     public var isSystemOSUpdateSnapshot: Bool {
@@ -289,6 +303,43 @@ public enum CloneMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+public enum PostRunAction: String, Codable, CaseIterable, Identifiable, Hashable {
+    case none = "none"
+    case ejectTarget = "eject"
+    case sleepMac = "sleep"
+    case ejectAndSleep = "eject_sleep"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .none: return L10n.t("post.none")
+        case .ejectTarget: return L10n.t("post.eject")
+        case .sleepMac: return L10n.t("post.sleep")
+        case .ejectAndSleep: return L10n.t("post.eject_sleep")
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .none: return ""
+        case .ejectTarget: return L10n.t("post.badge.eject")
+        case .sleepMac: return L10n.t("post.badge.sleep")
+        case .ejectAndSleep: return L10n.t("post.badge.eject_sleep")
+        }
+    }
+
+    public static func fromCLIArg(_ raw: String) -> PostRunAction? {
+        switch raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "none", "off": return PostRunAction.none
+        case "eject", "unmount": return .ejectTarget
+        case "sleep": return .sleepMac
+        case "eject-sleep", "eject_sleep", "both": return .ejectAndSleep
+        default: return nil
+        }
+    }
+}
+
 public struct CloneOptions: Codable, Hashable {
     public var verifyChecksum: Bool
     public var useSHA256: Bool
@@ -303,6 +354,7 @@ public struct CloneOptions: Codable, Hashable {
     public var rsyncDeleteExtraneous: Bool
     public var rsyncExcludes: [String]
     public var ignoreFullDiskAccessCheck: Bool
+    public var postRunAction: PostRunAction
 
     public init(
         verifyChecksum: Bool = true,
@@ -324,7 +376,8 @@ public struct CloneOptions: Codable, Hashable {
             ".TemporaryItems",
             "Library/Caches"
         ],
-        ignoreFullDiskAccessCheck: Bool = false
+        ignoreFullDiskAccessCheck: Bool = false,
+        postRunAction: PostRunAction = .none
     ) {
         self.verifyChecksum = verifyChecksum
         self.useSHA256 = useSHA256
@@ -339,6 +392,7 @@ public struct CloneOptions: Codable, Hashable {
         self.rsyncDeleteExtraneous = rsyncDeleteExtraneous
         self.rsyncExcludes = rsyncExcludes
         self.ignoreFullDiskAccessCheck = ignoreFullDiskAccessCheck
+        self.postRunAction = postRunAction
     }
 
     public init(from decoder: Decoder) throws {
@@ -363,6 +417,7 @@ public struct CloneOptions: Codable, Hashable {
             "Library/Caches"
         ]
         self.ignoreFullDiskAccessCheck = try c.decodeIfPresent(Bool.self, forKey: .ignoreFullDiskAccessCheck) ?? false
+        self.postRunAction = try c.decodeIfPresent(PostRunAction.self, forKey: .postRunAction) ?? .none
     }
 }
 
@@ -529,6 +584,7 @@ public enum ClonePhase: String, Codable {
     case snapshotting
     case validating
     case copying
+    case paused
     case verifying
     case finalizing
     case completed
@@ -542,6 +598,7 @@ public enum ClonePhase: String, Codable {
         case .snapshotting: return L10n.t("phase.snapshotting")
         case .validating: return L10n.t("phase.validating")
         case .copying: return L10n.t("phase.copying")
+        case .paused: return L10n.t("phase.paused")
         case .verifying: return L10n.t("phase.verifying")
         case .finalizing: return L10n.t("phase.finalizing")
         case .completed: return L10n.t("phase.completed")

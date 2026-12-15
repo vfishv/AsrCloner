@@ -152,6 +152,9 @@ struct ContentView: View {
         .sheet(isPresented: $appState.showHelperManageSheet) {
             PrivilegedHelperSheet(appState: appState)
         }
+        .sheet(isPresented: $appState.showDriveSetupSheet) {
+            DriveSetupAssistantSheet(appState: appState)
+        }
     }
 
     // MARK: - Sidebar (macOS 11+ Native Visual Effect)

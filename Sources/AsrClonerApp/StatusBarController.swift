@@ -37,6 +37,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             .sink { [weak self] _ in self?.updateStatusButton() }
             .store(in: &cancellables)
 
+        appState.$isPaused
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateStatusButton() }
+            .store(in: &cancellables)
+
         appState.$currentProgress
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateStatusButton() }
@@ -62,7 +67,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard let button = statusItem.button else { return }
 
         let symbolName: String
-        if appState.isRunning {
+        if appState.isRunning && appState.isPaused {
+            symbolName = "pause.circle"
+        } else if appState.isRunning {
             symbolName = "arrow.triangle.2.circlepath"
         } else if appState.permissionReport.fullDiskAccess == .denied {
             symbolName = "externaldrive.badge.exclamationmark"
@@ -77,7 +84,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         button.imagePosition = .imageLeading
 
         if appState.isRunning {
-            if let pct = appState.currentProgress.percent {
+            if appState.isPaused {
+                let pctPart = appState.currentProgress.percent.map { " \(Int($0.rounded()))%" } ?? ""
+                button.title = " \(L10n.t("menu.paused_short"))\(pctPart)"
+            } else if let pct = appState.currentProgress.percent {
                 button.title = " \(Int(pct.rounded()))%"
             } else {
                 button.title = " \(L10n.t("menu.cloning_short"))"
@@ -113,6 +123,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             let msgItem = NSMenuItem(title: "  \(appState.currentProgress.message)", action: nil, keyEquivalent: "")
             msgItem.isEnabled = false
             menu.addItem(msgItem)
+
+            let pauseResumeItem = NSMenuItem(
+                title: appState.isPaused ? L10n.t("menu.resume_task") : L10n.t("menu.pause_task"),
+                action: #selector(togglePauseResumeActiveTask),
+                keyEquivalent: ""
+            )
+            pauseResumeItem.target = self
+            menu.addItem(pauseResumeItem)
 
             let stopItem = NSMenuItem(title: L10n.t("menu.stop_task"), action: #selector(stopActiveTask), keyEquivalent: "")
             stopItem.target = self
@@ -245,6 +263,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             appState.recomputePreflight()
         }
         showMainWindowHandler()
+    }
+
+    @objc private func togglePauseResumeActiveTask() {
+        if appState.isPaused {
+            appState.resumeActiveClone()
+        } else {
+            appState.pauseActiveClone()
+        }
     }
 
     @objc private func stopActiveTask() {

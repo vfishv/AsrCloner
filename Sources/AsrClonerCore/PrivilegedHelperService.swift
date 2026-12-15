@@ -16,6 +16,7 @@ public enum PrivilegedHelperConstants {
 
 public enum HelperJobState: String, Codable, Equatable {
     case running
+    case paused
     case finished
     case interrupted
 }
@@ -95,8 +96,13 @@ public enum HelperRequest: Codable {
     case attachActiveClone
     case getActiveJobRecord
     case clearFinishedJob(requestID: String)
+    case pauseClone(requestID: String)
+    case resumeClone(requestID: String)
     case cancelClone(requestID: String)
     case deleteSnapshot(volumeDevice: String, snapshotUUIDOrName: String)
+    case mountSnapshot(volumeDevice: String, snapshotName: String, mountPoint: String)
+    case unmountSnapshot(mountPoint: String)
+    case formatExternalDisk(diskIdentifier: String, volumeName: String, filesystem: DiskFormatFilesystem, encryptionPassphrase: String?)
     case installSchedule(task: CloneTask)
     case removeSchedule(taskID: UUID)
 }
@@ -275,6 +281,28 @@ public final class PrivilegedHelperClient {
         return entry
     }
 
+    public func pauseClone(requestID: String) throws {
+        var remoteErr: String?
+        try send(.pauseClone(requestID: requestID)) { event in
+            if case let .error(msg) = event { remoteErr = msg }
+            return false
+        }
+        if let err = remoteErr {
+            throw PrivilegedHelperError.remoteError(err)
+        }
+    }
+
+    public func resumeClone(requestID: String) throws {
+        var remoteErr: String?
+        try send(.resumeClone(requestID: requestID)) { event in
+            if case let .error(msg) = event { remoteErr = msg }
+            return false
+        }
+        if let err = remoteErr {
+            throw PrivilegedHelperError.remoteError(err)
+        }
+    }
+
     public func cancelClone(requestID: String) throws {
         var remoteErr: String?
         try send(.cancelClone(requestID: requestID)) { event in
@@ -349,6 +377,67 @@ public final class PrivilegedHelperClient {
         var msgOut = ""
         var remoteErr: String?
         try send(.deleteSnapshot(volumeDevice: volumeDevice, snapshotUUIDOrName: snapshotUUIDOrName)) { event in
+            switch event {
+            case let .ok(m): msgOut = m
+            case let .error(e): remoteErr = e
+            default: break
+            }
+            return false
+        }
+        if let err = remoteErr {
+            throw PrivilegedHelperError.remoteError(err)
+        }
+        return msgOut
+    }
+
+    public func mountSnapshot(volumeDevice: String, snapshotName: String, mountPoint: String) throws -> String {
+        var msgOut = ""
+        var remoteErr: String?
+        try send(.mountSnapshot(volumeDevice: volumeDevice, snapshotName: snapshotName, mountPoint: mountPoint)) { event in
+            switch event {
+            case let .ok(m): msgOut = m
+            case let .error(e): remoteErr = e
+            default: break
+            }
+            return false
+        }
+        if let err = remoteErr {
+            throw PrivilegedHelperError.remoteError(err)
+        }
+        return msgOut
+    }
+
+    public func unmountSnapshot(mountPoint: String) throws -> String {
+        var msgOut = ""
+        var remoteErr: String?
+        try send(.unmountSnapshot(mountPoint: mountPoint)) { event in
+            switch event {
+            case let .ok(m): msgOut = m
+            case let .error(e): remoteErr = e
+            default: break
+            }
+            return false
+        }
+        if let err = remoteErr {
+            throw PrivilegedHelperError.remoteError(err)
+        }
+        return msgOut
+    }
+
+    public func formatExternalDisk(
+        diskIdentifier: String,
+        volumeName: String,
+        filesystem: DiskFormatFilesystem,
+        encryptionPassphrase: String?
+    ) throws -> String {
+        var msgOut = ""
+        var remoteErr: String?
+        try send(.formatExternalDisk(
+            diskIdentifier: diskIdentifier,
+            volumeName: volumeName,
+            filesystem: filesystem,
+            encryptionPassphrase: encryptionPassphrase
+        )) { event in
             switch event {
             case let .ok(m): msgOut = m
             case let .error(e): remoteErr = e
@@ -474,7 +563,7 @@ public final class PrivilegedHelperServer {
 
         // If the daemon itself just restarted (e.g. whole-Mac reboot / kernel panic) while a job was marked `.running`,
         // mark it `.interrupted` so the GUI/CLI can guide the user to resume (rsync) or restart (asr).
-        if record.state == .running {
+        if record.state == .running || record.state == .paused {
             record.state = .interrupted
             record.lastProgress = CloneProgress(
                 phase: .failed,
@@ -695,7 +784,7 @@ public final class PrivilegedHelperServer {
 
         case let .clearFinishedJob(requestID):
             stateLock.lock()
-            if let rec = currentJobRecord, rec.state != .running, (requestID.isEmpty || rec.requestID == requestID) {
+            if let rec = currentJobRecord, rec.state != .running, rec.state != .paused, (requestID.isEmpty || rec.requestID == requestID) {
                 currentJobRecord = nil
                 persistJobRecordLocked(nil)
             }
@@ -710,7 +799,7 @@ public final class PrivilegedHelperServer {
                 return
             }
 
-            if rec.state == .running {
+            if rec.state == .running || rec.state == .paused {
                 let sem = DispatchSemaphore(value: 0)
                 subscribers[clientFD] = sem
                 stateLock.unlock()
@@ -838,6 +927,44 @@ public final class PrivilegedHelperServer {
             // Wait until the job finishes or this caller socket drops (dropping does NOT stop the background worker!)
             callerSem.wait()
 
+        case let .pauseClone(requestID):
+            stateLock.lock()
+            let match = (currentJobRecord?.requestID == requestID) || requestID.isEmpty
+            let engine = match ? activeEngine : nil
+            stateLock.unlock()
+
+            if let engine = engine, engine.pause() {
+                stateLock.lock()
+                if var rec = currentJobRecord {
+                    rec.state = .paused
+                    currentJobRecord = rec
+                    persistJobRecordLocked(rec)
+                }
+                stateLock.unlock()
+                try? SocketIO.writeJSONLine(HelperEvent.ok(message: "已暂停正在执行的克隆任务。"), to: clientFD)
+            } else {
+                try? SocketIO.writeJSONLine(HelperEvent.error(message: "当前任务无法暂停或已处于暂停状态。"), to: clientFD)
+            }
+
+        case let .resumeClone(requestID):
+            stateLock.lock()
+            let match = (currentJobRecord?.requestID == requestID) || requestID.isEmpty
+            let engine = match ? activeEngine : nil
+            stateLock.unlock()
+
+            if let engine = engine, engine.resume() {
+                stateLock.lock()
+                if var rec = currentJobRecord {
+                    rec.state = .running
+                    currentJobRecord = rec
+                    persistJobRecordLocked(rec)
+                }
+                stateLock.unlock()
+                try? SocketIO.writeJSONLine(HelperEvent.ok(message: "已恢复克隆任务执行。"), to: clientFD)
+            } else {
+                try? SocketIO.writeJSONLine(HelperEvent.error(message: "当前无已暂停的克隆任务。"), to: clientFD)
+            }
+
         case let .cancelClone(requestID):
             stateLock.lock()
             let match = (currentJobRecord?.requestID == requestID) || requestID.isEmpty
@@ -865,6 +992,40 @@ public final class PrivilegedHelperServer {
             do {
                 let out = try discovery.deleteSnapshot(volumeDevice: trimmedVol, snapshotUUIDOrName: trimmedSnap)
                 try? SocketIO.writeJSONLine(HelperEvent.ok(message: out.isEmpty ? "快照已删除" : out), to: clientFD)
+            } catch {
+                try? SocketIO.writeJSONLine(HelperEvent.error(message: error.localizedDescription), to: clientFD)
+            }
+
+        case let .mountSnapshot(volumeDevice, snapshotName, mountPoint):
+            do {
+                let mounted = try discovery.mountSnapshotReadOnly(
+                    volumeDevice: volumeDevice,
+                    snapshotName: snapshotName,
+                    mountPoint: mountPoint
+                )
+                try? SocketIO.writeJSONLine(HelperEvent.ok(message: mounted), to: clientFD)
+            } catch {
+                try? SocketIO.writeJSONLine(HelperEvent.error(message: error.localizedDescription), to: clientFD)
+            }
+
+        case let .unmountSnapshot(mountPoint):
+            do {
+                let unmounted = try discovery.unmountSnapshot(mountPoint: mountPoint)
+                try? SocketIO.writeJSONLine(HelperEvent.ok(message: unmounted), to: clientFD)
+            } catch {
+                try? SocketIO.writeJSONLine(HelperEvent.error(message: error.localizedDescription), to: clientFD)
+            }
+
+        case let .formatExternalDisk(diskIdentifier, volumeName, filesystem, encryptionPassphrase):
+            do {
+                let formatService = DiskFormatService(discovery: discovery)
+                let out = try formatService.formatExternalDisk(
+                    diskIdentifier: diskIdentifier,
+                    volumeName: volumeName,
+                    filesystem: filesystem,
+                    encryptionPassphrase: encryptionPassphrase
+                )
+                try? SocketIO.writeJSONLine(HelperEvent.ok(message: out.isEmpty ? "格式化完成" : out), to: clientFD)
             } catch {
                 try? SocketIO.writeJSONLine(HelperEvent.error(message: error.localizedDescription), to: clientFD)
             }

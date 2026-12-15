@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 ARCH_MODE="native"
 MAKE_DMG=0
-APP_VERSION="1.0.0"
+APP_VERSION="1.0.1"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,7 +43,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: build_app.sh [--arch native|arm64|x86_64|universal] [--universal] [--version 1.0.0] [--output-dir dist] [--dmg]"
+      echo "Usage: build_app.sh [--arch native|arm64|x86_64|universal] [--universal] [--version 1.0.1] [--output-dir dist] [--dmg]"
       exit 0
       ;;
     *)

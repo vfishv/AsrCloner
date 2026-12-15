@@ -14,6 +14,9 @@ struct VolumesSnapshotsView: View {
                     Text(L10n.t("volumes.title"))
                         .font(.system(size: 13, weight: .bold))
                     Spacer()
+                    AsrActionButton(L10n.t("format.open_btn"), systemImage: "externaldrive.badge.plus", kind: .secondary) {
+                        appState.showDriveSetupSheet = true
+                    }
                     AsrActionButton(L10n.t("common.refresh"), systemImage: "arrow.clockwise", kind: .secondary, disabled: appState.isRefreshingDisks) {
                         appState.refreshDisks()
                     }
@@ -190,6 +193,25 @@ struct VolumesSnapshotsView: View {
                                                 if snap.isTimeMachineLocalSnapshot {
                                                     StatusPill(text: L10n.t("volumes.snap_local"), color: .green)
                                                 }
+
+                                                let isMounted = appState.mountedSnapshotPaths[snap.id] != nil
+                                                let isBusy = appState.isMountingSnapshotID == snap.id
+
+                                                if isMounted {
+                                                    StatusPill(text: L10n.t("volumes.snap_mounted_pill"), color: .purple)
+                                                    AsrActionButton(L10n.t("volumes.snap_open_finder"), systemImage: "folder", kind: .secondary, disabled: isBusy) {
+                                                        appState.mountSnapshotAndOpenInFinder(volume: vol, snapshot: snap)
+                                                    }
+                                                    AsrActionButton(L10n.t("volumes.snap_unmount"), systemImage: "eject", kind: .secondary, disabled: isBusy) {
+                                                        appState.unmountSnapshot(snap)
+                                                    }
+                                                } else {
+                                                    AsrActionButton(L10n.t("volumes.snap_browse"), systemImage: "eye", kind: .secondary, disabled: isBusy) {
+                                                        appState.mountSnapshotAndOpenInFinder(volume: vol, snapshot: snap)
+                                                    }
+                                                    .help(L10n.t("volumes.snap_browse_help"))
+                                                }
+
                                                 Button(action: {
                                                     appState.copyToClipboard(snap.name)
                                                 }) {

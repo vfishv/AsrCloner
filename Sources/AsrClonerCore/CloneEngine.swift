@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum CloneEngineError: Error, LocalizedError {
     case preflightBlocked([PreflightIssue])
@@ -58,6 +59,10 @@ public final class CloneEngine {
     private var caffeinateProcess: Process?
     private var activeHelperRequestID: String?
     private var isCancelledFlag = false
+    private var isPausedFlag = false
+    private var lastActivePhase: ClonePhase = .copying
+    private var lastPercent: Double?
+    private var activeEmitHandler: ProgressHandler?
 
     public init(
         discovery: DiskDiscoveryService = DiskDiscoveryService(),
@@ -71,9 +76,88 @@ public final class CloneEngine {
         geteuid() == 0
     }
 
+    public var isPaused: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isPausedFlag
+    }
+
+    @discardableResult
+    public func pause() -> Bool {
+        lock.lock()
+        let reqID = activeHelperRequestID
+        let proc = activeProcess
+        let alreadyPaused = isPausedFlag
+        let pct = lastPercent
+        let emit = activeEmitHandler
+        if reqID == nil, let proc = proc, proc.isRunning, !alreadyPaused {
+            let pid = proc.processIdentifier
+            if Darwin.kill(pid, SIGSTOP) == 0 {
+                isPausedFlag = true
+                lock.unlock()
+                emit?(CloneProgress(phase: .paused, percent: pct, message: L10n.t("engine.paused")))
+                return true
+            }
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
+
+        if let reqID = reqID {
+            do {
+                try helperClient.pauseClone(requestID: reqID)
+                lock.lock()
+                isPausedFlag = true
+                lock.unlock()
+                return true
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    public func resume() -> Bool {
+        lock.lock()
+        let reqID = activeHelperRequestID
+        let proc = activeProcess
+        let wasPaused = isPausedFlag
+        let phase = lastActivePhase
+        let pct = lastPercent
+        let emit = activeEmitHandler
+        if reqID == nil, let proc = proc, proc.isRunning, wasPaused {
+            let pid = proc.processIdentifier
+            if Darwin.kill(pid, SIGCONT) == 0 {
+                isPausedFlag = false
+                lock.unlock()
+                emit?(CloneProgress(phase: phase, percent: pct, message: L10n.t("engine.resumed")))
+                return true
+            }
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
+
+        if let reqID = reqID {
+            do {
+                try helperClient.resumeClone(requestID: reqID)
+                lock.lock()
+                isPausedFlag = false
+                lock.unlock()
+                return true
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
     public func cancel() {
         lock.lock()
         isCancelledFlag = true
+        let wasPaused = isPausedFlag
+        isPausedFlag = false
         let proc = activeProcess
         let caff = caffeinateProcess
         let reqID = activeHelperRequestID
@@ -83,6 +167,10 @@ public final class CloneEngine {
             try? helperClient.cancelClone(requestID: reqID)
         }
         if let proc = proc, proc.isRunning {
+            if wasPaused {
+                // Always wake stopped process first so SIGTERM is delivered immediately
+                _ = Darwin.kill(proc.processIdentifier, SIGCONT)
+            }
             proc.terminate()
         }
         if let caff = caff, caff.isRunning {
@@ -93,6 +181,9 @@ public final class CloneEngine {
     private func resetCancellation() {
         lock.lock()
         isCancelledFlag = false
+        isPausedFlag = false
+        lastActivePhase = .copying
+        lastPercent = nil
         lock.unlock()
     }
 
@@ -114,6 +205,14 @@ public final class CloneEngine {
         var logLines: [String] = []
 
         func emit(_ progress: CloneProgress) {
+            lock.lock()
+            if progress.phase != .paused {
+                lastActivePhase = progress.phase
+            }
+            if let pct = progress.percent {
+                lastPercent = pct
+            }
+            lock.unlock()
             if let raw = progress.rawLine {
                 logLines.append(raw)
             } else {
@@ -123,6 +222,16 @@ public final class CloneEngine {
                 Self.appendProgressJSONL(progress, to: path)
             }
             onProgress?(progress)
+        }
+
+        lock.lock()
+        activeEmitHandler = emit
+        lock.unlock()
+        defer {
+            lock.lock()
+            activeEmitHandler = nil
+            isPausedFlag = false
+            lock.unlock()
         }
 
         emit(CloneProgress(phase: .preflight, percent: nil, message: "正在执行磁盘与容量安全预检..."))
@@ -273,6 +382,20 @@ public final class CloneEngine {
             }
         }
 
+        // Release sleep guards before running post-flight eject / sleep actions
+        powerAssertion.endPreventSleep()
+        stopCaffeinate()
+
+        // Execute optional Post-Run Action (only on successful non-dry-run completion)
+        if job.options.postRunAction != .none {
+            runPostFlightAction(
+                action: job.options.postRunAction,
+                targetPath: targetPath,
+                targetVolume: tgtVol,
+                emit: emit
+            )
+        }
+
         emit(CloneProgress(phase: .completed, percent: 100, message: "克隆与校验全部完成。"))
 
         return RunHistoryEntry(
@@ -289,6 +412,42 @@ public final class CloneEngine {
             exitCode: lastExitCode,
             logOutput: logLines.joined(separator: "\n")
         )
+    }
+
+    private func runPostFlightAction(
+        action: PostRunAction,
+        targetPath: String,
+        targetVolume: CloneVolume?,
+        emit: (CloneProgress) -> Void
+    ) {
+        let shouldEject = (action == .ejectTarget || action == .ejectAndSleep)
+        let shouldSleep = (action == .sleepMac || action == .ejectAndSleep)
+
+        if shouldEject {
+            // Strict guard: never attempt to unmount `/` or the active boot volume
+            let isBoot = targetPath == "/" || (targetVolume?.isCurrentBootVolume == true)
+            if isBoot {
+                emit(CloneProgress(phase: .finalizing, percent: 99, message: L10n.t("post.eject_skipped_boot")))
+            } else {
+                let unmountTarget = targetVolume?.deviceNode ?? targetPath
+                emit(CloneProgress(phase: .finalizing, percent: 99, message: L10n.t("post.ejecting", unmountTarget)))
+                let res = try? SystemCommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", unmountTarget])
+                if res?.exitCode == 0 {
+                    emit(CloneProgress(phase: .finalizing, percent: 99, message: L10n.t("post.eject_ok", unmountTarget)))
+                } else {
+                    let errMsg = res?.stderrString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    emit(CloneProgress(phase: .finalizing, percent: 99, message: L10n.t("post.eject_warn", errMsg)))
+                }
+            }
+        }
+
+        if shouldSleep {
+            emit(CloneProgress(phase: .finalizing, percent: 100, message: L10n.t("post.sleep_scheduled")))
+            // Delay 3 seconds asynchronously so history persistence, Unix socket delivery, and notifications complete before sleep
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
+                _ = try? SystemCommandRunner.run("/usr/bin/pmset", arguments: ["sleepnow"])
+            }
+        }
     }
 
     /// Executes a clone job from a non-root GUI app.

@@ -526,4 +526,93 @@ final class AsrClonerCoreTests: XCTestCase {
             XCTAssertFalse(CloneMode.bootableFull.title.isEmpty)
         }
     }
+
+    func testSystemCommandAvailabilityChecksAllTenTools() {
+        XCTAssertEqual(AsrClonerVersion.current, "1.0.1")
+        let report = PermissionService().inspectPermissions()
+        XCTAssertEqual(report.toolChecks.count, 10)
+        let ids = Set(report.toolChecks.map { $0.id })
+        XCTAssertEqual(ids, ["asr", "diskutil", "rsync", "tmutil", "mount_apfs", "umount", "caffeinate", "pmset", "launchctl", "osascript"])
+        XCTAssertTrue(report.allCoreToolsAvailable)
+        XCTAssertTrue(report.allToolsAvailable)
+    }
+
+    func testDiskFormatSafetyBlocksInternalAndBootDisks() {
+        let internalDisk = ExternalDiskCandidate(
+            deviceIdentifier: "disk0",
+            mediaName: "APPLE SSD",
+            busProtocol: "Apple Fabric",
+            sizeBytes: 1_000_000_000_000,
+            partitionScheme: "GUID_partition_scheme",
+            existingVolumeNames: ["Macintosh HD"],
+            isInternal: true,
+            isBootDisk: false,
+            isRemovable: false
+        )
+        XCTAssertThrowsError(try DiskFormatService.validateCandidateSafety(internalDisk, volumeName: "AsrBackup")) { err in
+            XCTAssertEqual(err as? DiskFormatError, .internalDiskBlocked("disk0"))
+        }
+
+        let bootDisk = ExternalDiskCandidate(
+            deviceIdentifier: "disk2",
+            mediaName: "External Boot SSD",
+            busProtocol: "USB",
+            sizeBytes: 1_000_000_000_000,
+            partitionScheme: "GUID_partition_scheme",
+            existingVolumeNames: ["macOS"],
+            isInternal: false,
+            isBootDisk: true,
+            isRemovable: true
+        )
+        XCTAssertThrowsError(try DiskFormatService.validateCandidateSafety(bootDisk, volumeName: "AsrBackup")) { err in
+            XCTAssertEqual(err as? DiskFormatError, .bootDiskBlocked("disk2"))
+        }
+
+        let validExternal = ExternalDiskCandidate(
+            deviceIdentifier: "disk5",
+            mediaName: "Samsung T7",
+            busProtocol: "USB",
+            sizeBytes: 2_000_000_000_000,
+            partitionScheme: "FDisk_partition_scheme",
+            existingVolumeNames: ["UNTITLED"],
+            isInternal: false,
+            isBootDisk: false,
+            isRemovable: true
+        )
+        XCTAssertNoThrow(try DiskFormatService.validateCandidateSafety(validExternal, volumeName: "AsrBackup"))
+        XCTAssertThrowsError(try DiskFormatService.validateCandidateSafety(validExternal, volumeName: "Bad/Name"))
+
+        XCTAssertTrue(DiskFormatService.isValidWholeDiskIdentifier("disk5"))
+        XCTAssertTrue(DiskFormatService.isValidWholeDiskIdentifier("/dev/disk12"))
+        XCTAssertFalse(DiskFormatService.isValidWholeDiskIdentifier("disk5s1"))
+        XCTAssertFalse(DiskFormatService.isValidWholeDiskIdentifier("disk5; rm -rf /"))
+
+        let cmds = DiskFormatService.previewCommands(
+            diskIdentifier: "disk5",
+            volumeName: "AsrBackup",
+            filesystem: .apfs,
+            enableEncryption: true
+        )
+        XCTAssertEqual(cmds.count, 2)
+        XCTAssertTrue(cmds[0].contains("/usr/sbin/diskutil eraseDisk APFS AsrBackup GPT /dev/disk5"))
+        XCTAssertTrue(cmds[1].contains("encryptVolume /Volumes/AsrBackup -user disk -stdinpassphrase"))
+    }
+
+    func testSnapshotMountPathValidationAndPostRunActionDecoding() throws {
+        let suggested = DiskDiscoveryService.suggestedSnapshotMountPoint(for: "com.apple.TimeMachine.2026-12-15-080000.local")
+        XCTAssertTrue(DiskDiscoveryService.isValidSnapshotMountPoint(suggested))
+        XCTAssertFalse(DiskDiscoveryService.isValidSnapshotMountPoint("/"))
+        XCTAssertFalse(DiskDiscoveryService.isValidSnapshotMountPoint("/tmp/AsrCloner_Snapshots"))
+        XCTAssertFalse(DiskDiscoveryService.isValidSnapshotMountPoint("/tmp/AsrCloner_Snapshots/../etc"))
+        XCTAssertFalse(DiskDiscoveryService.isValidSnapshotMountPoint("/tmp/AsrCloner_Snapshots/a/b"))
+
+        // Backward-compatible decoding of legacy CloneOptions without postRunAction
+        let legacyJSON = #"{"verifyChecksum":true,"useSHA256":false,"useReplication":true}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(CloneOptions.self, from: legacyJSON)
+        XCTAssertEqual(decoded.postRunAction, .none)
+        XCTAssertEqual(PostRunAction.fromCLIArg("none"), PostRunAction.none)
+        XCTAssertEqual(PostRunAction.fromCLIArg("eject"), .ejectTarget)
+        XCTAssertEqual(PostRunAction.fromCLIArg("sleep"), .sleepMac)
+        XCTAssertEqual(PostRunAction.fromCLIArg("eject-sleep"), .ejectAndSleep)
+    }
 }

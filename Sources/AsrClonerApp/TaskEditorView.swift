@@ -263,6 +263,13 @@ struct TaskEditorView: View {
                             pickDirectory(isTarget: isTarget)
                         }
                     }
+
+                    if isTarget {
+                        Divider()
+                        Button(L10n.t("format.open_btn")) {
+                            appState.showDriveSetupSheet = true
+                        }
+                    }
                 } label: {
                     HStack {
                         Text(matchedVol?.name ?? (selectedRef.isEmpty ? placeholder : selectedRef))
@@ -469,6 +476,27 @@ struct TaskEditorView: View {
                     Divider()
 
                     HStack(spacing: 10) {
+                        Image(systemName: "power")
+                            .foregroundColor(.accentColor)
+                        Text(L10n.t("editor.post_action_label"))
+                            .font(.system(size: 12, weight: .semibold))
+
+                        Picker("", selection: Binding(
+                            get: { task.options.postRunAction },
+                            set: { action in appState.updateSelectedTask { $0.options.postRunAction = action } }
+                        )) {
+                            ForEach(PostRunAction.allCases) { act in
+                                Text(act.displayName).tag(act)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                        Spacer()
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 10) {
                         Image(systemName: "calendar.badge.clock")
                             .foregroundColor(.accentColor)
                         Text(L10n.t("editor.schedule_label"))
@@ -519,6 +547,9 @@ struct TaskEditorView: View {
                     Text(L10n.t("editor.advanced_title"))
                         .font(.system(size: 13, weight: .semibold))
                     Spacer()
+                    if task.options.postRunAction != .none {
+                        StatusPill(text: task.options.postRunAction.shortBadge, color: .purple)
+                    }
                     Text(task.schedule.summaryText)
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -857,6 +888,15 @@ struct TaskEditorView: View {
             Spacer()
 
             if appState.isRunning {
+                if appState.isPaused {
+                    AsrActionButton(L10n.t("editor.resume_task"), systemImage: "play.fill", kind: .primary) {
+                        appState.resumeActiveClone()
+                    }
+                } else {
+                    AsrActionButton(L10n.t("editor.pause_task"), systemImage: "pause.fill", kind: .secondary) {
+                        appState.pauseActiveClone()
+                    }
+                }
                 AsrActionButton(L10n.t("editor.stop_task"), systemImage: "stop.fill", kind: .destructive) {
                     appState.cancelActiveClone()
                 }

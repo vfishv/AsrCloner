@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum DiskDiscoveryError: Error, LocalizedError {
     case commandFailed(command: String, exitCode: Int32, stderr: String)
@@ -314,6 +315,26 @@ public final class DiskDiscoveryService {
         return nil
     }
 
+    public static let snapshotMountRoot = "/tmp/AsrCloner_Snapshots"
+
+    /// Validates that a mount point is strictly inside `/tmp/AsrCloner_Snapshots/<single-component>` with zero path traversal.
+    public static func isValidSnapshotMountPoint(_ path: String) -> Bool {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        let prefix = snapshotMountRoot + "/"
+        guard std.hasPrefix(prefix) else { return false }
+        let remainder = String(std.dropFirst(prefix.count))
+        return !remainder.isEmpty && !remainder.contains("/") && remainder != "." && remainder != ".."
+    }
+
+    /// Generates a safe deterministic read-only mount point inside `/tmp/AsrCloner_Snapshots/`.
+    public static func suggestedSnapshotMountPoint(for snapshotName: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let cleaned = String(snapshotName.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        let trimmed = String(cleaned.prefix(96))
+        let folder = trimmed.isEmpty ? "snapshot_\(Int(Date().timeIntervalSince1970))" : trimmed
+        return "\(snapshotMountRoot)/\(folder)"
+    }
+
     /// Lists APFS snapshots on a volume (device identifier or mount point).
     public func listSnapshots(for target: String) throws -> [APFSSnapshotInfo] {
         let res = try SystemCommandRunner.run("/usr/sbin/diskutil", arguments: ["apfs", "listSnapshots", target, "-plist"])
@@ -339,9 +360,119 @@ public final class DiskDiscoveryService {
                 uuid: uuid,
                 xid: xid,
                 purgeable: purgeable,
-                limitingContainerShrink: limiting
+                limitingContainerShrink: limiting,
+                sourceVolumeDevice: target
             )
         }
+    }
+
+    /// Lists APFS snapshots across a volume (and its paired ROSV Data volume if applicable), deduplicated by UUID/name.
+    public func listSnapshotsForVolume(_ volume: CloneVolume) -> [APFSSnapshotInfo] {
+        var results: [APFSSnapshotInfo] = []
+        var seen: Set<String> = []
+
+        // Prefer paired Data volume first for Time Machine local snapshots, plus primary volume (System / standalone)
+        var targets: [String] = []
+        if let dataDev = volume.pairedDataDeviceIdentifier, !dataDev.isEmpty {
+            targets.append(volume.isCurrentBootVolume ? "/System/Volumes/Data" : "/dev/\(dataDev)")
+        }
+        targets.append(volume.preferredASRSourcePath)
+
+        for target in targets {
+            guard let snaps = try? listSnapshots(for: target) else { continue }
+            for snap in snaps {
+                let key = snap.uuid.isEmpty ? snap.name : snap.uuid
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    results.append(snap)
+                }
+            }
+        }
+        return results
+    }
+
+    /// Mounts an APFS snapshot strictly read-only (`-o rdonly`) at a validated path under `/tmp/AsrCloner_Snapshots/`.
+    public func mountSnapshotReadOnly(volumeDevice: String, snapshotName: String, mountPoint: String) throws -> String {
+        guard Self.isValidSnapshotMountPoint(mountPoint) else {
+            throw DiskDiscoveryError.commandFailed(
+                command: "mount_apfs",
+                exitCode: 22,
+                stderr: "Invalid snapshot mount point (must be inside \(Self.snapshotMountRoot)): \(mountPoint)"
+            )
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: Self.snapshotMountRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
+        // Ensure mount point is readable by local user even when created by root helper
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: Self.snapshotMountRoot)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mountPoint)
+
+        let sourceArg: String
+        if volumeDevice.hasPrefix("/") {
+            sourceArg = volumeDevice
+        } else {
+            sourceArg = "/dev/\(volumeDevice)"
+        }
+
+        let res = try SystemCommandRunner.run(
+            "/sbin/mount_apfs",
+            arguments: ["-o", "rdonly", "-s", snapshotName, sourceArg, mountPoint]
+        )
+        guard res.exitCode == 0 else {
+            try? fm.removeItem(atPath: mountPoint)
+            throw DiskDiscoveryError.commandFailed(
+                command: "/sbin/mount_apfs -o rdonly -s \(snapshotName) \(sourceArg) \(mountPoint)",
+                exitCode: res.exitCode,
+                stderr: res.stderrString.isEmpty ? res.stdoutString : res.stderrString
+            )
+        }
+        return mountPoint
+    }
+
+    /// Unmounts a previously mounted read-only snapshot under `/tmp/AsrCloner_Snapshots/` and removes its empty directory.
+    public func unmountSnapshot(mountPoint: String) throws -> String {
+        guard Self.isValidSnapshotMountPoint(mountPoint) else {
+            throw DiskDiscoveryError.commandFailed(
+                command: "umount",
+                exitCode: 22,
+                stderr: "Refused to unmount path outside \(Self.snapshotMountRoot): \(mountPoint)"
+            )
+        }
+
+        let res = try SystemCommandRunner.run("/sbin/umount", arguments: [mountPoint])
+        if res.exitCode != 0 {
+            // Fallback to diskutil unmount
+            let fallback = try SystemCommandRunner.run("/usr/sbin/diskutil", arguments: ["unmount", mountPoint])
+            if fallback.exitCode != 0 {
+                throw DiskDiscoveryError.commandFailed(
+                    command: "umount \(mountPoint)",
+                    exitCode: fallback.exitCode,
+                    stderr: fallback.stderrString.isEmpty ? res.stderrString : fallback.stderrString
+                )
+            }
+        }
+        try? FileManager.default.removeItem(atPath: mountPoint)
+        return mountPoint
+    }
+
+    /// Returns currently active mount points inside `/tmp/AsrCloner_Snapshots/` (read-only check via `statfs`).
+    public func listActiveSnapshotMountPoints() -> Set<String> {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: Self.snapshotMountRoot) else {
+            return []
+        }
+        var rootStat = stat()
+        guard stat(Self.snapshotMountRoot, &rootStat) == 0 else { return [] }
+
+        var active: Set<String> = []
+        for entry in entries {
+            let full = "\(Self.snapshotMountRoot)/\(entry)"
+            var st = stat()
+            if stat(full, &st) == 0 && st.st_dev != rootStat.st_dev {
+                active.insert(full)
+            }
+        }
+        return active
     }
 
     /// Creates a local APFS snapshot on the boot volume via `tmutil localsnapshot`.

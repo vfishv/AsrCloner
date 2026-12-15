@@ -122,7 +122,7 @@ final class AsrClonerCLIApp {
             switch subcommand {
             case "list", "ls":
                 return try handleList(rest)
-            case "permissions", "perm", "fda":
+            case "permissions", "perm", "fda", "doctor", "check-tools":
                 return handlePermissions(rest)
             case "snapshots", "snap":
                 return try handleSnapshots(rest)
@@ -194,10 +194,15 @@ final class AsrClonerCLIApp {
             print("    检测探针: \(TermStyle.dim(probed))")
         }
         print("  当前进程 Root 权限:      \(report.isRunningAsRoot ? TermStyle.green("✓ root (euid=0)") : TermStyle.yellow("普通用户（执行克隆时需 sudo 或 GUI 授权）"))")
-        print("  /usr/sbin/asr:           \(yesNo(report.asrAvailable))")
-        print("  /usr/sbin/diskutil:      \(yesNo(report.diskutilAvailable))")
-        print("  /usr/bin/tmutil:         \(yesNo(report.tmutilAvailable))")
-        print("  /usr/bin/rsync:          \(yesNo(report.rsyncAvailable))")
+        print("")
+        print(TermStyle.bold("  系统命令支持检测 (\(report.availableToolCount)/\(report.toolChecks.count)):"))
+        for tool in report.toolChecks {
+            let paddedPath = tool.path.padding(toLength: 22, withPad: " ", startingAt: 0)
+            let tag = tool.required ? "[核心]" : "[扩展]"
+            let status = yesNo(tool.available, yes: "✓ 支持", no: "✗ 缺失")
+            print("    \(paddedPath) \(status)  \(TermStyle.dim(tag)) \(tool.localizedPurpose)")
+        }
+        print("")
         print("  防休眠保护 (IOKit+caff): \(yesNo(report.powerStatus.caffeinateAvailable, yes: "✓ 就绪（无需额外隐私授权）", no: "⚠ 仅 IOKit 可用"))")
         print("  供电状态:                \(report.powerStatus.isOnACPower ? TermStyle.green(report.powerStatus.summaryText) : TermStyle.yellow(report.powerStatus.summaryText))")
         if report.powerStatus.isLowPowerMode {
@@ -276,6 +281,20 @@ final class AsrClonerCLIApp {
         if args.hasFlag("--create") {
             let out = try discovery.createLocalSnapshot()
             print(TermStyle.green("已创建本地快照: \(out)"))
+            return 0
+        }
+
+        if let mountSnap = args.value(for: "--mount-ro") {
+            let target = args.positionalArguments(skippingValueFlags: ["--mount-ro", "--mount-point"]).first ?? "/System/Volumes/Data"
+            let mountPoint = args.value(for: "--mount-point") ?? DiskDiscoveryService.suggestedSnapshotMountPoint(for: mountSnap)
+            let mounted = try discovery.mountSnapshotReadOnly(volumeDevice: target, snapshotName: mountSnap, mountPoint: mountPoint)
+            print(TermStyle.green("已只读挂载快照到: \(mounted)"))
+            return 0
+        }
+
+        if let unmountPath = args.value(for: "--unmount") {
+            let unmounted = try discovery.unmountSnapshot(mountPoint: unmountPath)
+            print(TermStyle.green("已卸载只读快照目录: \(unmounted)"))
             return 0
         }
 
@@ -753,6 +772,9 @@ final class AsrClonerCLIApp {
         opts.preventSleep = !args.hasFlag("--allow-sleep")
         opts.rsyncDeleteExtraneous = !args.hasFlag("--no-delete")
         opts.ignoreFullDiskAccessCheck = args.hasFlag("--ignore-fda")
+        if let afterRaw = args.value(for: "--after"), let after = PostRunAction.fromCLIArg(afterRaw) {
+            opts.postRunAction = after
+        }
         let excludes = args.values(for: "--exclude")
         if !excludes.isEmpty {
             opts.rsyncExcludes.append(contentsOf: excludes)
@@ -801,11 +823,11 @@ final class AsrClonerCLIApp {
           asrcloner list [--all] [--json]
               列出所有 APFS 容器、macOS 系统+数据卷组与独立卷
 
-          asrcloner permissions [--open-settings] [--json]
-              检测完全磁盘访问权限 (Full Disk Access)、Root 权限与 asr/diskutil/tmutil 可用性
+          asrcloner permissions | doctor [--open-settings] [--json]
+              检测完全磁盘访问权限 (Full Disk Access)、Root 权限与全部 10 项 macOS 系统命令支持情况
 
-          asrcloner snapshots [volume] [--create] [--delete <name|uuid>] [--json]
-              查看、创建（tmutil）或删除指定卷的 APFS 快照
+          asrcloner snapshots [volume] [--create] [--mount-ro <name>] [--unmount <path>] [--delete <name|uuid>] [--json]
+              查看、创建（tmutil）、只读挂载浏览、卸载或删除指定卷的 APFS 快照
 
           asrcloner check-boot [volume] [--json]
               检查目标卷是否具备完整可启动结构（APFS + System/Data + Preboot + Recovery）
@@ -824,6 +846,7 @@ final class AsrClonerCLIApp {
                 --auto-snapshot                         克隆前自动创建本地快照
                 --buffers <n> --buffer-size <MB>        自定义 asr 缓冲区
                 --dry-run                               仅预检与打印命令，不写入磁盘
+                --after <none|eject|sleep|eject-sleep>  克隆成功后的自动动作（推出目标卷 / 休眠）
                 --ignore-fda                            忽略完全磁盘访问权限阻塞（仅限恢复模式等特殊环境）
                 --yes                                   跳过交互式抹盘确认（用于自动化脚本）
 

@@ -115,6 +115,7 @@ final class AppState: ObservableObject {
 
     // Execution state
     @Published var isRunning: Bool = false
+    @Published var isPaused: Bool = false
     @Published var runningTaskID: UUID?
     @Published var currentProgress: CloneProgress = CloneProgress(phase: .idle, percent: nil, message: "准备就绪")
     @Published var liveLogs: [String] = []
@@ -127,6 +128,14 @@ final class AppState: ObservableObject {
     @Published var inspectedSnapshots: [APFSSnapshotInfo] = []
     @Published var inspectedBootReport: BootabilityReport?
     @Published var isInspectingVolume: Bool = false
+    @Published var mountedSnapshotPaths: [String: String] = [:]
+    @Published var isMountingSnapshotID: String?
+
+    // New External Drive Setup Assistant state
+    @Published var showDriveSetupSheet: Bool = false
+    @Published var externalDiskCandidates: [ExternalDiskCandidate] = []
+    @Published var isLoadingExternalDisks: Bool = false
+    @Published var isFormattingDisk: Bool = false
 
     // History state
     @Published var history: [RunHistoryEntry] = []
@@ -221,8 +230,9 @@ final class AppState: ObservableObject {
                     return
                 }
                 switch rec.state {
-                case .running:
+                case .running, .paused:
                     self.interruptedJobRecord = nil
+                    self.isPaused = (rec.state == .paused)
                     if !self.isRunning && !self.isAttachingToDaemon {
                         self.attachToRunningDaemonJob(initialRecord: rec)
                     }
@@ -660,16 +670,84 @@ final class AppState: ObservableObject {
         startExecution(task: task, dryRun: false)
     }
 
+    func pauseActiveClone() {
+        guard isRunning, !isPaused else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var ok = false
+            if let reqID = self.activeDaemonRequestID {
+                do {
+                    try self.helperClient.pauseClone(requestID: reqID)
+                    ok = true
+                } catch {
+                    DispatchQueue.main.async {
+                        self.liveLogs.append(L10n.t("engine.pause_failed", error.localizedDescription))
+                    }
+                    return
+                }
+            } else {
+                ok = self.engine.pause()
+            }
+            DispatchQueue.main.async {
+                if ok {
+                    self.isPaused = true
+                    self.currentProgress = CloneProgress(
+                        phase: .paused,
+                        percent: self.currentProgress.percent,
+                        message: L10n.t("engine.paused")
+                    )
+                    self.liveLogs.append("[\(ClonePhase.paused.displayName)] \(L10n.t("engine.paused"))")
+                } else {
+                    self.liveLogs.append(L10n.t("engine.pause_unsupported"))
+                }
+            }
+        }
+    }
+
+    func resumeActiveClone() {
+        guard isRunning, isPaused else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var ok = false
+            if let reqID = self.activeDaemonRequestID {
+                do {
+                    try self.helperClient.resumeClone(requestID: reqID)
+                    ok = true
+                } catch {
+                    DispatchQueue.main.async {
+                        self.liveLogs.append(L10n.t("engine.resume_failed", error.localizedDescription))
+                    }
+                    return
+                }
+            } else {
+                ok = self.engine.resume()
+            }
+            DispatchQueue.main.async {
+                if ok {
+                    self.isPaused = false
+                    self.currentProgress = CloneProgress(
+                        phase: .copying,
+                        percent: self.currentProgress.percent,
+                        message: L10n.t("engine.resumed")
+                    )
+                    self.liveLogs.append("[\(ClonePhase.copying.displayName)] \(L10n.t("engine.resumed"))")
+                }
+            }
+        }
+    }
+
     func cancelActiveClone() {
         if let reqID = activeDaemonRequestID {
             try? helperClient.cancelClone(requestID: reqID)
         }
         engine.cancel()
+        isPaused = false
         liveLogs.append("[用户操作] 正在请求中止任务...")
     }
 
     private func startExecution(task: CloneTask, dryRun: Bool) {
         isRunning = true
+        isPaused = false
         runningTaskID = task.id
         liveLogs = ["=== \(dryRun ? "Dry-Run 预览" : "开始执行任务")：\(task.name) ==="]
         currentProgress = CloneProgress(phase: .preflight, percent: nil, message: "正在初始化...")
@@ -704,6 +782,7 @@ final class AppState: ObservableObject {
 
                 DispatchQueue.main.async {
                     self.isRunning = false
+                    self.isPaused = false
                     self.runningTaskID = nil
                     self.history = self.store.loadHistory()
                     if !dryRun, let idx = self.tasks.firstIndex(where: { $0.id == task.id }) {
@@ -741,6 +820,7 @@ final class AppState: ObservableObject {
             } catch {
                 DispatchQueue.main.async {
                     self.isRunning = false
+                    self.isPaused = false
                     self.runningTaskID = nil
                     self.currentProgress = CloneProgress(phase: .failed, percent: nil, message: error.localizedDescription)
                     self.liveLogs.append("[错误] \(error.localizedDescription)")
@@ -754,6 +834,7 @@ final class AppState: ObservableObject {
     private func pushProgressOnMain(_ progress: CloneProgress) {
         DispatchQueue.main.async {
             self.currentProgress = progress
+            self.isPaused = (progress.phase == .paused)
             let line = progress.rawLine ?? "[\(progress.phase.displayName)] \(progress.message)"
             self.liveLogs.append(line)
             if self.liveLogs.count > 1000 {
@@ -772,13 +853,171 @@ final class AppState: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let target = volume.preferredASRSourcePath
-            let snaps = (try? self.discovery.listSnapshots(for: target)) ?? []
+            let snaps = self.discovery.listSnapshotsForVolume(volume)
             let boot = try? self.discovery.checkBootability(for: volume.deviceIdentifier)
+            let activeMounts = self.discovery.listActiveSnapshotMountPoints()
+            var mountMap: [String: String] = [:]
+            for snap in snaps {
+                let expected = DiskDiscoveryService.suggestedSnapshotMountPoint(for: snap.name)
+                if activeMounts.contains(expected) {
+                    mountMap[snap.id] = expected
+                }
+            }
             DispatchQueue.main.async {
                 self.inspectedSnapshots = snaps
                 self.inspectedBootReport = boot
+                self.mountedSnapshotPaths = mountMap
                 self.isInspectingVolume = false
+            }
+        }
+    }
+
+    func mountSnapshotAndOpenInFinder(volume: CloneVolume, snapshot: APFSSnapshotInfo) {
+        if let existing = mountedSnapshotPaths[snapshot.id] {
+            NSWorkspace.shared.open(URL(fileURLWithPath: existing))
+            return
+        }
+        isMountingSnapshotID = snapshot.id
+        let mountPoint = DiskDiscoveryService.suggestedSnapshotMountPoint(for: snapshot.name)
+        let sourceDev = snapshot.sourceVolumeDevice ?? volume.preferredASRSourcePath
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let mountedPath: String
+                if self.helperClient.ping() != nil {
+                    mountedPath = try self.helperClient.mountSnapshot(
+                        volumeDevice: sourceDev,
+                        snapshotName: snapshot.name,
+                        mountPoint: mountPoint
+                    )
+                } else if CloneEngine.isRunningAsRoot {
+                    mountedPath = try self.discovery.mountSnapshotReadOnly(
+                        volumeDevice: sourceDev,
+                        snapshotName: snapshot.name,
+                        mountPoint: mountPoint
+                    )
+                } else {
+                    let srcArg = sourceDev.hasPrefix("/") ? sourceDev : "/dev/\(sourceDev)"
+                    let shellCmd = "mkdir -p \(CommandSpec.shellEscape(mountPoint)) && /sbin/mount_apfs -o rdonly -s \(CommandSpec.shellEscape(snapshot.name)) \(CommandSpec.shellEscape(srcArg)) \(CommandSpec.shellEscape(mountPoint))"
+                    let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                    let script = "do shell script \"\(escaped)\" with administrator privileges"
+                    let res = try SystemCommandRunner.run("/usr/bin/osascript", arguments: ["-e", script])
+                    if res.exitCode != 0 {
+                        throw DiskDiscoveryError.commandFailed(
+                            command: "mount_apfs -o rdonly -s \(snapshot.name)",
+                            exitCode: res.exitCode,
+                            stderr: res.stderrString
+                        )
+                    }
+                    mountedPath = mountPoint
+                }
+
+                DispatchQueue.main.async {
+                    self.isMountingSnapshotID = nil
+                    self.mountedSnapshotPaths[snapshot.id] = mountedPath
+                    NSWorkspace.shared.open(URL(fileURLWithPath: mountedPath))
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isMountingSnapshotID = nil
+                    self.alertTitle = L10n.t("volumes.snap_mount_failed")
+                    self.alertMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func unmountSnapshot(_ snapshot: APFSSnapshotInfo) {
+        guard let mountPoint = mountedSnapshotPaths[snapshot.id] else { return }
+        isMountingSnapshotID = snapshot.id
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                if self.helperClient.ping() != nil {
+                    _ = try self.helperClient.unmountSnapshot(mountPoint: mountPoint)
+                } else {
+                    do {
+                        _ = try self.discovery.unmountSnapshot(mountPoint: mountPoint)
+                    } catch {
+                        let shellCmd = "/sbin/umount \(CommandSpec.shellEscape(mountPoint)) && rmdir \(CommandSpec.shellEscape(mountPoint)) 2>/dev/null || true"
+                        let escaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                        let script = "do shell script \"\(escaped)\" with administrator privileges"
+                        let res = try SystemCommandRunner.run("/usr/bin/osascript", arguments: ["-e", script])
+                        if res.exitCode != 0 {
+                            throw error
+                        }
+                    }
+                }
+                DispatchQueue.main.async {
+                    self.isMountingSnapshotID = nil
+                    self.mountedSnapshotPaths.removeValue(forKey: snapshot.id)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isMountingSnapshotID = nil
+                    self.alertTitle = L10n.t("volumes.snap_unmount_failed")
+                    self.alertMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    // MARK: - New External Drive Setup Assistant
+
+    func refreshExternalDisks() {
+        isLoadingExternalDisks = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let svc = DiskFormatService(discovery: self.discovery)
+            let disks = (try? svc.discoverExternalPhysicalDisks()) ?? []
+            DispatchQueue.main.async {
+                self.externalDiskCandidates = disks
+                self.isLoadingExternalDisks = false
+            }
+        }
+    }
+
+    func formatExternalDisk(
+        disk: ExternalDiskCandidate,
+        volumeName: String,
+        filesystem: DiskFormatFilesystem,
+        passphrase: String?,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        isFormattingDisk = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let output: String
+                if self.helperClient.ping() != nil {
+                    output = try self.helperClient.formatExternalDisk(
+                        diskIdentifier: disk.deviceIdentifier,
+                        volumeName: volumeName,
+                        filesystem: filesystem,
+                        encryptionPassphrase: passphrase
+                    )
+                } else {
+                    let svc = DiskFormatService(discovery: self.discovery)
+                    output = try svc.formatExternalDisk(
+                        diskIdentifier: disk.deviceIdentifier,
+                        volumeName: volumeName,
+                        filesystem: filesystem,
+                        encryptionPassphrase: passphrase
+                    )
+                }
+                DispatchQueue.main.async {
+                    self.isFormattingDisk = false
+                    self.refreshDisks()
+                    self.refreshExternalDisks()
+                    completion(.success(output))
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isFormattingDisk = false
+                    completion(.failure(error))
+                }
             }
         }
     }
