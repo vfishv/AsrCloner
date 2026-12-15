@@ -33,50 +33,95 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // 1. Language Switcher Card
+                    // 1. Appearance Mode Card (Follow System / Light / Dark)
                     CardContainer(padding: 16) {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
-                                Image(systemName: "globe")
+                                Image(systemName: appState.appearance.systemImage)
                                     .font(.system(size: 16))
                                     .foregroundColor(.accentColor)
-                                Text(L10n.t("settings.lang_section"))
+                                Text(L10n.t("settings.appearance_section"))
                                     .font(.system(size: 14, weight: .bold))
                                 Spacer()
                                 StatusPill(
-                                    text: L10n.t("settings.lang_current_effective", effectiveLang.nativeDisplayName),
+                                    text: appState.appearance.localizedTitle,
                                     color: .accentColor
                                 )
                             }
 
-                            Text(L10n.t("settings.lang_desc"))
+                            Text(L10n.t("settings.appearance_desc"))
                                 .font(.system(size: 12))
                                 .foregroundColor(.secondary)
 
-                            // Clean macOS 11+ compatible 2x5 language selector grid (10 languages + Follow System)
-                            VStack(spacing: 8) {
-                                languageChoiceButton(.system, isSelected: currentLang == .system)
-                                HStack(spacing: 8) {
-                                    languageChoiceButton(.en, isSelected: currentLang == .en)
-                                    languageChoiceButton(.zh, isSelected: currentLang == .zh)
-                                }
-                                HStack(spacing: 8) {
-                                    languageChoiceButton(.zhHant, isSelected: currentLang == .zhHant)
-                                    languageChoiceButton(.ja, isSelected: currentLang == .ja)
-                                }
-                                HStack(spacing: 8) {
-                                    languageChoiceButton(.ko, isSelected: currentLang == .ko)
-                                    languageChoiceButton(.de, isSelected: currentLang == .de)
-                                }
-                                HStack(spacing: 8) {
-                                    languageChoiceButton(.fr, isSelected: currentLang == .fr)
-                                    languageChoiceButton(.es, isSelected: currentLang == .es)
-                                }
-                                HStack(spacing: 8) {
-                                    languageChoiceButton(.it, isSelected: currentLang == .it)
-                                    languageChoiceButton(.nl, isSelected: currentLang == .nl)
+                            HStack(spacing: 10) {
+                                ForEach(AppAppearance.allCases) { mode in
+                                    appearanceChoiceButton(mode, isSelected: appState.appearance == mode)
                                 }
                             }
+                        }
+                    }
+
+                    // 2. Language Switcher Card (Compact Dropdown)
+                    CardContainer(padding: 16) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(.accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.t("settings.lang_section"))
+                                        .font(.system(size: 14, weight: .bold))
+                                    Text(L10n.t("settings.lang_current_effective", effectiveLang.nativeDisplayName))
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+
+                                Menu {
+                                    ForEach(AppLanguage.allCases) { lang in
+                                        Button(action: {
+                                            appState.language = lang
+                                        }) {
+                                            if currentLang == lang {
+                                                Label("[\(lang.flagOrCode)] \(lang.nativeDisplayName)", systemImage: "checkmark")
+                                            } else {
+                                                Text("[\(lang.flagOrCode)] \(lang.nativeDisplayName)")
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(currentLang.flagOrCode)
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .foregroundColor(.accentColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.14))
+                                            .cornerRadius(4)
+                                        Text(currentLang.nativeDisplayName)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundColor(Color(NSColor.labelColor))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(Color(NSColor.windowBackgroundColor))
+                                    .cornerRadius(8)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(Color(NSColor.separatorColor).opacity(0.75), lineWidth: 1)
+                                    )
+                                }
+                                .menuStyle(BorderlessButtonMenuStyle())
+                                .fixedSize()
+                            }
+
+                            Text(L10n.t("settings.lang_desc"))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.secondary)
                         }
                     }
 
@@ -206,6 +251,41 @@ struct SettingsView: View {
                             infoRow(L10n.t("settings.compat_row"), value: L10n.t("settings.compat_value"))
 
                             HStack {
+                                Text(L10n.t("settings.license_row"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 150, alignment: .leading)
+                                StatusPill(text: L10n.t("settings.license_value"), color: .green)
+                                Spacer()
+                            }
+
+                            HStack {
+                                Text(L10n.t("settings.github_row"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 150, alignment: .leading)
+                                Button(action: {
+                                    if let url = URL(string: "https://github.com/vfishv/AsrCloner") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }) {
+                                    Text("https://github.com/vfishv/AsrCloner")
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundColor(.accentColor)
+                                        .underline()
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                                Spacer()
+                                AsrActionButton(L10n.t("settings.open_github"), systemImage: "safari", kind: .secondary) {
+                                    if let url = URL(string: "https://github.com/vfishv/AsrCloner") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                            }
+
+                            Divider()
+
+                            HStack {
                                 Text(L10n.t("settings.data_dir_row"))
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(.secondary)
@@ -226,20 +306,16 @@ struct SettingsView: View {
         }
     }
 
-    private func languageChoiceButton(_ lang: AppLanguage, isSelected: Bool) -> some View {
+    private func appearanceChoiceButton(_ mode: AppAppearance, isSelected: Bool) -> some View {
         Button(action: {
-            appState.language = lang
+            appState.appearance = mode
         }) {
             HStack(spacing: 8) {
-                Text(lang.flagOrCode)
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                Image(systemName: mode.systemImage)
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(isSelected ? .white : .accentColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(isSelected ? Color.white.opacity(0.22) : Color.accentColor.opacity(0.12))
-                    .cornerRadius(4)
 
-                Text(lang.nativeDisplayName)
+                Text(mode.localizedTitle)
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
                     .foregroundColor(isSelected ? .white : Color(NSColor.labelColor))
                     .lineLimit(1)
@@ -252,8 +328,8 @@ struct SettingsView: View {
                         .foregroundColor(.white)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
             .background(isSelected ? Color.accentColor : Color(NSColor.windowBackgroundColor))
             .cornerRadius(8)

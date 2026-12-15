@@ -12,6 +12,7 @@ final class AsrClonerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     func applicationDidFinishLaunching(_ notification: Notification) {
         AsrClonerAppDelegate.shared = self
         NSApp.setActivationPolicy(.regular)
+        AppState.shared.applyAppearance()
 
         statusBarController = StatusBarController(
             appState: AppState.shared,
@@ -31,6 +32,7 @@ final class AsrClonerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             mainWindow = window
             window.delegate = self
             window.isReleasedWhenClosed = false
+            window.appearance = AppState.shared.appearance.nsAppearance
         }
     }
 

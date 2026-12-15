@@ -30,6 +30,38 @@ public enum SidebarTab: String, CaseIterable, Identifiable {
     }
 }
 
+public enum AppAppearance: String, Codable, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var localizedTitle: String {
+        switch self {
+        case .system: return L10n.t("settings.appearance_system")
+        case .light: return L10n.t("settings.appearance_light")
+        case .dark: return L10n.t("settings.appearance_dark")
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .system: return "circle.lefthalf.fill"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.stars.fill"
+        }
+    }
+
+    public var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 final class AppState: ObservableObject {
     static let shared = AppState()
 
@@ -43,6 +75,14 @@ final class AppState: ObservableObject {
             if let vol = inspectedVolume {
                 inspectVolume(vol)
             }
+        }
+    }
+
+    // Appearance mode (Follow System / Light / Dark, persisted in UserDefaults)
+    @Published var appearance: AppAppearance {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: "asrcloner.appearance")
+            applyAppearance()
         }
     }
 
@@ -118,6 +158,12 @@ final class AppState: ObservableObject {
     init() {
         self.language = L10n.shared.language
         let defaults = UserDefaults.standard
+        if let rawAppearance = defaults.string(forKey: "asrcloner.appearance"),
+           let parsedAppearance = AppAppearance(rawValue: rawAppearance) {
+            self.appearance = parsedAppearance
+        } else {
+            self.appearance = .system
+        }
         if defaults.object(forKey: "asrcloner.keepInMenuBarOnClose") == nil {
             self.keepInMenuBarOnClose = true
         } else {
@@ -125,6 +171,7 @@ final class AppState: ObservableObject {
         }
         self.hideDockIconWhenClosed = defaults.bool(forKey: "asrcloner.hideDockIconWhenClosed")
 
+        applyAppearance()
         loadPersistedData()
         refreshPermissions()
         refreshHelperDaemonStatus()
@@ -136,6 +183,16 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             self?.refreshPermissions()
             self?.refreshHelperDaemonStatus()
+        }
+    }
+
+    func applyAppearance() {
+        let target = appearance.nsAppearance
+        DispatchQueue.main.async {
+            NSApp?.appearance = target
+            for window in NSApp?.windows ?? [] {
+                window.appearance = target
+            }
         }
     }
 
